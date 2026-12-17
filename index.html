@@ -1059,7 +1059,7 @@ async function iniciarAuth(){
 
 function desconectar(){
   if(accessToken&&window.google)google.accounts.oauth2.revoke(accessToken);
-  accessToken=null;driveFileId=null;sessionStorage.removeItem(LS_TOK);
+  accessToken=null;driveFileId=null;exportFileId=null;clearTimeout(exportTO);sessionStorage.removeItem(LS_TOK);
   setSyncUI('disconnected','Desconectado. Datos guardados localmente.');
 }
 
@@ -1115,6 +1115,7 @@ async function syncFromDrive(){
     setSyncUI('ok','Drive · '+new Date().toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit'}));
     renderObras();
     procesarFotosPendientes();   // F-04: subir fotos que quedaron en cola sin conexión
+    programarExport();           // copia de lectura para Claude
   }catch(e){if(e.message!=='401'){setSyncUI('ok','Datos locales (sin Drive)');renderObras();}}
 }
 
@@ -1130,9 +1131,40 @@ async function saveAndSync(){
 async function subirAhora(opts){
   clearTimeout(syncTO); syncTO=null;
   if(!accessToken||!hayPendiente()) return;
-  try{await writeFile(state,opts);limpiarPendiente();setSyncUI('ok','Drive · '+new Date().toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit'}));}
+  try{await writeFile(state,opts);limpiarPendiente();programarExport();setSyncUI('ok','Drive · '+new Date().toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit'}));}
   catch(e){if(e.message!=='401')setSyncUI('ok','Guardado localmente · pendiente de subir');}
 }
+// ══ EXPORT DE LECTURA PARA CLAUDE ══════════════════════════
+// Copia de solo lectura de los datos en "Mi unidad" (archivo ito_serviu_export.json),
+// para que Claude pueda consultar fechas y pendientes. Usa el mismo token y el mismo
+// permiso drive.file que ya tiene la app: no agrega permisos, no guarda el token y
+// el archivo queda privado (solo visible para tu cuenta). Omite imágenes y adjuntos
+// embebidos para que el archivo sea liviano. Si falla, no afecta la sincronización.
+const EXPORT_NAME='ito_serviu_export.json';
+let exportFileId=null, exportTO=null;
+function datosParaExport(obj){
+  return JSON.parse(JSON.stringify(obj,(k,v)=>{
+    if(typeof v==='string'&&(v.startsWith('data:')||v.length>20000)) return '[omitido]';
+    return v;
+  }));
+}
+async function exportarParaClaude(){
+  if(!accessToken) return;
+  try{
+    const body=JSON.stringify({exportadoEn:new Date().toISOString(),datos:datosParaExport(state)});
+    if(!exportFileId){
+      const q=encodeURIComponent(`name='${EXPORT_NAME}' and trashed=false`);
+      const d=await(await apiFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)`)).json();
+      exportFileId=d.files?.length?d.files[0].id:null;
+      if(!exportFileId){
+        const m=await(await apiFetch('https://www.googleapis.com/drive/v3/files',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:EXPORT_NAME,mimeType:'application/json'})})).json();
+        exportFileId=m.id;
+      }
+    }
+    if(exportFileId) await apiFetch(`https://www.googleapis.com/upload/drive/v3/files/${exportFileId}?uploadType=media`,{method:'PATCH',headers:{'Content-Type':'application/json'},body});
+  }catch(e){ exportFileId=null; }
+}
+function programarExport(){ clearTimeout(exportTO); exportTO=setTimeout(exportarParaClaude,3000); }
 document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='hidden'&&syncTO) subirAhora({keepalive:true}); });
 window.addEventListener('pagehide',()=>{ if(syncTO) subirAhora({keepalive:true}); });
 
